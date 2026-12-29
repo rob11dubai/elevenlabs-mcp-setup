@@ -1,2 +1,5 @@
 .env
 .env.*
+
+# rendered video outputs (large binaries)
+video-edit/*.mp4
