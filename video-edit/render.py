@@ -5,16 +5,16 @@ Style A traits reproduced:
   - "screens" (photos, articles, news lists) shown with a slow 3D push-in / tilt
   - footage shown as a floating rounded card with neon red->magenta glow,
     over a slowly rotating red sunburst, flying in with overshoot + motion blur
-  - condensed bold title card with word-by-word pop and red highlight box
+  - condensed bold title card with word-by-word pop
+  - red highlight sweep ONLY on key phrases in on-screen source text (article,
+    news list), with the surrounding text blurred; narration is never captioned
   - zoom-blur whip transitions on every cut, light film grain
 """
-import json, math, os, subprocess, sys
+import math, os, subprocess, sys
 import numpy as np, cv2
 from PIL import Image, ImageDraw, ImageFont
 
-SRC, OUT_VIDEO = sys.argv[1], sys.argv[2]
-FONT_DIR = sys.argv[3]
-CAPS = sys.argv[4] if len(sys.argv) > 4 else None
+SRC, OUT_VIDEO, FONT_DIR = sys.argv[1:4]
 LIMIT = float(os.environ.get("LIMIT", "999"))
 START = float(os.environ.get("START", "0"))
 
@@ -28,8 +28,8 @@ SEGS = [
     (8.85, 12.53, "card"),
     (12.53, 14.30, "card"),
     (14.30, 16.87, "title"),
-    (16.87, 21.70, "screen"),
-    (21.70, 35.13, "card"),
+    (16.87, 22.00, "screen"),
+    (22.00, 35.13, "card"),
     (35.13, 37.83, "card"),
     (37.83, 41.67, "card"),
     (41.67, 45.00, "screen"),
@@ -138,7 +138,6 @@ def place(canvas, src, mask, dst_quad, glow=True, shadow=True):
 # ---------- fonts / text ----------
 ANTON = os.path.join(FONT_DIR, "anton.ttf")
 INTER_B = "/usr/share/fonts/opentype/inter/Inter-Bold.otf"
-INTER_SB = "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf"
 
 def text_layer(draw_fn):
     im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -151,74 +150,82 @@ def text_layer(draw_fn):
 def over(canvas, rgb, al):
     canvas[:] = canvas * (1 - al) + rgb * al
 
-# ---------- captions (optional, from word timestamps) ----------
-captions = []
-if CAPS and os.path.exists(CAPS):
-    captions = json.load(open(CAPS))  # [{"start","end","words":[{"w","s","e"}]}]
+# ---------- highlight sweep on on-screen source text ----------
+RED = np.array([22, 10, 178], np.float32)  # BGR
 
-CAP_FONT = ImageFont.truetype(INTER_SB, 46)
-HL = (200, 20, 31)
+def focus(frame, rect, amt):
+    """Blur everything outside rect (feathered), like style A's quote focus."""
+    if amt <= 0:
+        return frame
+    x0, y0, x1, y1 = rect
+    m = np.zeros((H // 4, W // 4), np.float32)
+    m[max(0, y0 // 4):max(0, y1 // 4), x0 // 4:x1 // 4] = 1
+    m = cv2.resize(cv2.GaussianBlur(m, (0, 0), 2.5), (W, H))[..., None]
+    b = cv2.GaussianBlur(frame, (0, 0), 5.5).astype(np.float32)
+    keep = 1 - amt * (1 - m)
+    return np.clip(frame * keep + b * (1 - keep), 0, 255).astype(np.uint8)
 
-def draw_caption(canvas, t):
-    for c in captions:
-        if c["start"] <= t < c["end"]:
-            break
-    else:
+def red_box(frame, x0, y0, x1, y1, lo, hi, ch):
+    """Repaint a box as white text on red; ch[lo..hi] maps text..background."""
+    if x1 - x0 < 2 or y1 <= 0:
         return
-    words = c["words"]
-    appear = min(1, (t - c["start"]) / 0.18)
-    def fn(d, im):
-        sp = d.textlength(" ", font=CAP_FONT)
-        widths = [d.textlength(w["w"], font=CAP_FONT) for w in words]
-        # wrap to 2 lines max at 1300px
-        lines, cur, cw = [], [], 0
-        for i, wd in enumerate(widths):
-            if cur and cw + sp + wd > 1300:
-                lines.append(cur); cur, cw = [], 0
-            cw += (sp if cur else 0) + wd
-            cur.append(i)
-        lines.append(cur)
-        lh = 64
-        boxw = max(sum(widths[i] for i in ln) + sp * (len(ln) - 1) for ln in lines) + 80
-        boxh = lh * len(lines) + 56
-        x0 = (W - boxw) / 2
-        y0 = H - 90 - boxh + (1 - ease_out_back(appear)) * 60
-        sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(sh).rounded_rectangle([x0, y0 + 14, x0 + boxw, y0 + boxh + 14], 26, fill=(0, 0, 0, 90))
-        im.alpha_composite(sh)
-        d.rounded_rectangle([x0, y0, x0 + boxw, y0 + boxh], 26, fill=(255, 255, 255, 250), outline=(225, 225, 230, 255), width=2)
-        # pass 1: dark text + red sweep boxes; pass 2: white text clipped to the boxes
-        white = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        wd_ = ImageDraw.Draw(white)
-        clip = Image.new("L", (W, H), 0)
-        cd = ImageDraw.Draw(clip)
-        for li, ln in enumerate(lines):
-            lw = sum(widths[i] for i in ln) + sp * (len(ln) - 1)
-            x = (W - lw) / 2
-            y = y0 + 28 + li * lh
-            for j, i in enumerate(ln):
-                w = words[i]
-                spoken = t >= w["s"]
-                d.text((x, y), w["w"], font=CAP_FONT, fill=(40, 40, 46, 255) if spoken else (120, 120, 128, 255))
-                if spoken:
-                    frac = min(1, (t - w["s"]) / max(0.06, w["e"] - w["s"]))
-                    nxt = j < len(ln) - 1 and t >= words[i + 1]["s"]
-                    box = [x - 6, y - 2, x + widths[i] * frac + (sp + 6 if nxt else 6), y + lh - 8]
-                    d.rectangle(box, fill=HL)
-                    cd.rectangle(box, fill=255)
-                    wd_.text((x, y), w["w"], font=CAP_FONT, fill=(255, 255, 255, 255))
-                x += widths[i] + sp
-        im.paste(white, (0, 0), Image.composite(white, Image.new("RGBA", (W, H)), clip).getchannel("A"))
-    rgb, al = text_layer(fn)
-    over(canvas, rgb, al * appear)
+    y0 = max(0, y0)
+    p = frame[y0:y1, x0:x1].astype(np.float32)
+    v = p.mean(2) if ch is None else p[..., ch]
+    a = np.clip((v - lo) / (hi - lo), 0, 1)[..., None]
+    frame[y0:y1, x0:x1] = RED * a + 255 * (1 - a)
+
+def tmz_highlight(frame, t):
+    """Turn the article's own pink marker into the red sweep."""
+    frame = frame.copy()
+    frame[:52, :300] = frame[52:104, :300]      # label is redrawn on top later
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, (140, 60, 150), (165, 200, 255))
+    m[:290] = 0; m[600:] = 0
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    rows = np.where((m > 0).sum(1) > 6)[0]
+    if len(rows) < 10:
+        return frame
+    for grp in np.split(rows, np.where(np.diff(rows) > 8)[0] + 1):
+        if len(grp) < 60:
+            continue
+        cols = np.where((m[grp[0]:grp[-1] + 1] > 0).sum(0) > 3)[0]
+        red_box(frame, cols[0], grp[0], cols[-1] + 1, grp[-1] + 1, 15, 95, 1)
+    return focus(frame, (195, 300, 1400, 590), ease_io((t - 18.4) / 0.5))
+
+NEWS_T0 = 52.75
+NEWS_LINES = [(8, 70, 1098, 122), (8, 126, 170, 176)]   # inside the tracked template
+news = {"tpl": None, "pos": None}
+
+def news_highlight(frame, t):
+    if t < NEWS_T0:
+        return frame
+    r = cv2.matchTemplate(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), news["tpl"], cv2.TM_CCOEFF_NORMED)
+    _, v, _, p = cv2.minMaxLoc(r)
+    if v > 0.93 or news["pos"] is None:
+        news["pos"] = p
+    px, py = news["pos"]
+    frame = frame.copy()
+    total = sum(l[2] - l[0] for l in NEWS_LINES)
+    left = ease_io((t - NEWS_T0) / 1.25) * total
+    for x0, y0, x1, y1 in NEWS_LINES:
+        w = min(left, x1 - x0)
+        red_box(frame, px + x0, py + y0, int(px + x0 + w), py + y1, 95, 195, None)
+        left -= w
+        if left <= 0:
+            break
+    return focus(frame, (px - 10, py + 60, px + 1120, py + 185), ease_io((t - NEWS_T0) / 0.4))
+
+LABEL_FONT = ImageFont.truetype(INTER_B, 30)
+def draw_label(canvas, text):
+    rgb, al = text_layer(lambda d, im: d.text((36, 30), text, font=LABEL_FONT, fill=(255, 255, 255, 255), stroke_width=3, stroke_fill=(0, 0, 0, 255)))
+    over(canvas, rgb, al)
 
 # ---------- title card ----------
 TITLE_FONT = ImageFont.truetype(ANTON, 190)
-# (word, appear time, line); line 2 is the small kicker line
-TITLE_WORDS = [("\u201cI", 14.80, 0), ("WILL", 14.95, 0), ("SURVIVE\u201d", 15.12, 1),
-               ("AT", 15.54, 2), ("THE", 15.88, 2), ("TOP", 16.00, 2), ("OF", 16.18, 2), ("HER", 16.32, 2), ("LUNGS", 16.46, 2)]
-LINE_Y = {0: 200, 1: 430, 2: 690}
-LINE_SIZE = {0: 190, 1: 190, 2: 84}
+TITLE_WORDS = [("\u201cI", 14.80, 0), ("WILL", 14.95, 0), ("SURVIVE\u201d", 15.12, 1)]
+LINE_Y = {0: 270, 1: 510}
+LINE_SIZE = {0: 210, 1: 210}
 
 def draw_title(canvas, t, t0, icon):
     canvas[:] = sunburst(t)
@@ -242,13 +249,9 @@ def draw_title(canvas, t, t0, icon):
             f = ImageFont.truetype(ANTON, int(size * sc))
             wlen = d.textlength(word, font=f)
             yy_ = y - (sc - 1) * size / 2
-            if line == 1:  # red highlight box like style A
-                hp = min(1, (t - ts - 0.15) / 0.35)
-                if hp > 0:
-                    d.rectangle([line_x - 18, yy_ + 18, line_x - 18 + (wlen + 36) * ease_io(hp), yy_ + 240 * sc], fill=(200, 20, 31, 255))
             d.text((line_x + 8, yy_ + 10), word, font=f, fill=(0, 0, 0, 120))
             d.text((line_x, yy_), word, font=f, fill=(255, 255, 255, 255))
-            line_x += wlen + (40 if line < 2 else 24)
+            line_x += wlen + 40
     rgb, al = text_layer(fn)
     over(canvas, rgb, al)
 
@@ -276,11 +279,13 @@ def render_card(frame, t, s, e, sub=0.0):
     place(canvas, src, CARD_MASK, q)
     return lens(np.clip(canvas, 0, 255).astype(np.uint8))
 
-def render_screen(frame, t, s, e, tilt_dir):
+def render_screen(frame, t, s, e, tilt_dir, pan=None):
     p = ease_io((t - s) / max(0.5, e - s))
     zoom = 1.04 + 0.10 * p
     ry = tilt_dir * (0.12 - 0.08 * p)
     q = quad(W / 2 + tilt_dir * 20 * (1 - p), H / 2, W * zoom, H * zoom, ry, 0.05, tilt_dir * 0.01)
+    if pan:   # text shots: camera leans in on the headline
+        q = quad(W / 2 + pan[0], H / 2 + pan[1], W * (1.24 + 0.08 * p), H * (1.24 + 0.08 * p), tilt_dir * (0.06 - 0.04 * p), 0.03, 0)
     canvas = np.full((H, W, 3), 235, np.float32)
     place(canvas, frame, np.full((H, W), 255, np.uint8), q, glow=False, shadow=False)
     return lens(np.clip(canvas, 0, 255).astype(np.uint8), wash=(238, 238, 238))
@@ -311,9 +316,15 @@ cap = cv2.VideoCapture(SRC)
 # grab icon frame for the title card
 cap.set(cv2.CAP_PROP_POS_MSEC, 13600)
 ok, icf = cap.read()
-icon = icf[:, 420:420 + 1080]
+icon = icf[:, 150:150 + 1080]
 icon = cv2.resize(icon, (600, 600), interpolation=cv2.INTER_AREA)
-cap.set(cv2.CAP_PROP_POS_MSEC, START * 1000)
+def grab(n):
+    cap.set(cv2.CAP_PROP_POS_FRAMES, n)
+    return cap.read()[1]
+# the source has an orange flash at 21.7-22.2 s: hold clean frames over it
+HOLD = {**{k: grab(650) for k in range(651, 660)}, **{k: grab(668) for k in range(660, 668)}}
+news["tpl"] = cv2.cvtColor(grab(1590), cv2.COLOR_BGR2GRAY)[360:540, 230:1340]
+cap.set(cv2.CAP_PROP_POS_FRAMES, round(START * FPS))
 
 ff = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", str(FPS),
                        "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", OUT_VIDEO],
@@ -324,6 +335,7 @@ while True:
     if not ok:
         break
     t = n / FPS
+    frame = HOLD.get(n, frame)
     if t >= LIMIT:
         break
     i = seg_of(t)
@@ -334,7 +346,14 @@ while True:
         else:
             out = render_card(frame, t, s, e)
     elif kind == "screen":
-        out = render_screen(frame, t, s, e, 1 if i % 4 == 0 else -1)
+        pan = None
+        if s == 16.87:
+            frame, pan = tmz_highlight(frame, t), (165, 60)
+        elif s == 49.80:
+            frame, pan = news_highlight(frame, t), (165, 90)
+        out = render_screen(frame, t, s, e, 1 if i % 4 == 0 else -1, pan)
+        if s == 16.87:
+            draw_label(out, "SOURCE/TMZ")
     elif kind == "face":
         out = render_face(frame, t, s, e)
     else:
@@ -342,7 +361,6 @@ while True:
         draw_title(c, t, s, icon)
         out = lens(np.clip(c, 0, 255).astype(np.uint8))
     out = np.clip(out, 0, 255).astype(np.float32)
-    draw_caption(out, t)
     # whip transition around every cut
     d = min(abs(t - c_) for c_ in CUTS)
     if d < 0.14:
